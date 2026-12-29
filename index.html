@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#F5820B" />
+  <meta name="description" content="KOTOBA は、単語帳グループを作って、4択・カード・タイピングで楽しく覚えられる単語帳アプリです。手動はもちろん、CSVからもまとめて単語を追加できます。" />
+  <meta property="og:title" content="KOTOBA — 単語帳" />
+  <meta property="og:description" content="覚えたい言葉を、自分だけの一冊に。単語帳グループを作って、楽しく覚えよう。" />
+  <meta property="og:type" content="website" />
+  <title>KOTOBA — 単語帳</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="bg-decor" aria-hidden="true">
+    <span class="blob blob-a"></span>
+    <span class="blob blob-b"></span>
+    <span class="blob blob-c"></span>
+  </div>
+
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="メインナビゲーション">
+      <a class="brand" href="#/home" aria-label="KOTOBA ホーム">
+        <span class="brand-mark">K</span>
+        <span class="brand-text"><strong>KOTOBA</strong><small>単語帳</small></span>
+      </a>
+
+      <nav class="side-nav">
+        <a href="#/home" data-nav="home"><span class="nav-ico" data-icon="book"></span><span>単語帳</span></a>
+        <a href="#/stats" data-nav="stats"><span class="nav-ico" data-icon="chart"></span><span>学習データ</span></a>
+        <a href="#/profile" data-nav="profile"><span class="nav-ico" data-icon="user"></span><span>マイページ</span></a>
+      </nav>
+
+      <div class="side-quote">
+        <div class="side-mascot" aria-hidden="true">
+          <svg viewBox="0 0 120 100" fill="none">
+            <ellipse cx="60" cy="62" rx="42" ry="32" fill="#FFC66F"/>
+            <path d="M60 31c0-12 9-20 21-20-1 11-8 19-21 20Z" fill="#6FBF5E"/>
+            <path d="M40 55c4-4 10-4 14 0" stroke="#3B2A1B" stroke-width="4" stroke-linecap="round"/>
+            <path d="M67 55c4-4 10-4 14 0" stroke="#3B2A1B" stroke-width="4" stroke-linecap="round"/>
+            <circle cx="32" cy="67" r="7" fill="#FF8E8E" opacity=".7"/>
+            <circle cx="88" cy="67" r="7" fill="#FF8E8E" opacity=".7"/>
+            <path d="M55 66c3 4 8 4 11 0" stroke="#3B2A1B" stroke-width="3.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <p class="side-quote-title">ちりも積もれば山となる。</p>
+        <p class="side-quote-sub">今日もひとつずつ、ことばを増やそう。</p>
+      </div>
+
+      <div class="side-foot">KOTOBA — ことばの手帖</div>
+    </aside>
+
+    <div class="content">
+      <header class="mobile-topbar">
+        <a class="brand" href="#/home" aria-label="KOTOBA ホーム">
+          <span class="brand-mark">K</span>
+          <span class="brand-text"><strong>KOTOBA</strong><small>単語帳</small></span>
+        </a>
+        <span class="topbar-tag">ことばの手帖</span>
+      </header>
+
+      <main id="app" class="app" tabindex="-1">
+        <noscript>
+          <div class="noscript">この単語帳アプリを利用するには、JavaScriptを有効にしてください。</div>
+        </noscript>
+      </main>
+    </div>
+  </div>
+
+  <nav class="bottom-nav" aria-label="メインナビゲーション">
+    <a href="#/home" data-nav="home"><span class="nav-ico" data-icon="book"></span><span>単語帳</span></a>
+    <a href="#/stats" data-nav="stats"><span class="nav-ico" data-icon="chart"></span><span>学習データ</span></a>
+    <a href="#/profile" data-nav="profile"><span class="nav-ico" data-icon="user"></span><span>マイページ</span></a>
+  </nav>
+
+  <button id="fab" class="fab is-hidden" type="button" aria-label="新しい単語帳を作成" title="新しい単語帳を作成">
+    <span class="fab-plus" data-icon="plus"></span>
+    <span class="fab-label">新しい単語帳</span>
+  </button>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
