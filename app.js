@@ -5,6 +5,17 @@
      Constants
      ======================================================================== */
   const STORAGE_KEY = 'kotoba.state.v1';
+  const SESSION_KEY = 'kotoba.session.v1';
+  const SYNC_KEY = 'kotoba.sync.v1';
+  const SYNC_LABELS = {
+    off: '',
+    idle: 'クラウド同期',
+    synced: '同期済み',
+    pending: '同期待ち…',
+    syncing: '同期中…',
+    error: '同期エラー',
+    offline: 'オフライン'
+  };
   const THEMES = [
     { id: 'tangerine', name: 'タンジェリン' },
     { id: 'ocean', name: 'オーシャン' },
@@ -54,7 +65,10 @@
     calendar: '<rect x="3" y="4.5" width="18" height="17" rx="3"/><path d="M8 2.5v4M16 2.5v4M3 10h18"/>',
     info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
     target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>',
-    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    cloud: '<path d="M17.5 19H7a5 5 0 0 1-.9-9.92A6 6 0 0 1 17.7 10.1 4.5 4.5 0 0 1 17.5 19Z"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>'
   };
 
   function icon(name, size = 20, cls = '') {
@@ -295,25 +309,678 @@
 
   let storageWarned = false;
 
-  function loadState() {
+  function readLocalStateRaw() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = normalizeState(JSON.parse(raw));
-        if (parsed) return parsed;
-      }
-    } catch (e) { /* corrupted or unavailable storage */ }
-    return createInitialState();
+      if (!raw) return null;
+      return normalizeState(JSON.parse(raw));
+    } catch (e) {
+      return null;
+    }
   }
 
-  function saveState() {
+  function loadState() {
+    return readLocalStateRaw() || createInitialState();
+  }
+
+  function writeLocalState() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      return true;
     } catch (e) {
       if (!storageWarned) {
         storageWarned = true;
         toast('ブラウザにデータを保存できませんでした', 'error');
       }
+      return false;
+    }
+  }
+
+  function saveState() {
+    writeLocalState();
+    if (session) schedulePush();
+  }
+
+  /* ========================================================================
+     Account (ID login) & cloud sync
+     ======================================================================== */
+  const cloud = window.KotobaCloud;
+
+  function loadSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      if (s && typeof s.id === 'string' && s.id && typeof s.key === 'string' && s.key) {
+        return { id: s.id, key: s.key };
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  let session = loadSession();
+  let booted = false;
+  let bootFailed = false;
+  let initialSyncing = false;
+  let bootLocalTouched = false;
+  const sync = {
+    status: session ? 'idle' : 'off',
+    rev: 0,
+    updatedAt: 0,
+    lastSyncedAt: 0,
+    dirty: false,
+    changeSeq: 0,
+    pushing: false,
+    timer: null,
+    retryTimer: null,
+    errorToastShown: false,
+    authBusy: false
+  };
+
+  function saveSession() {
+    try {
+      if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      else localStorage.removeItem(SESSION_KEY);
+    } catch (e) { /* ignore */ }
+  }
+
+  function saveSyncMeta() {
+    try {
+      if (!session) { localStorage.removeItem(SYNC_KEY); return; }
+      localStorage.setItem(SYNC_KEY, JSON.stringify({
+        key: session.key,
+        rev: sync.rev,
+        updatedAt: sync.updatedAt,
+        lastSyncedAt: sync.lastSyncedAt,
+        dirty: sync.dirty
+      }));
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadSyncMeta() {
+    if (!session) return;
+    try {
+      const raw = localStorage.getItem(SYNC_KEY);
+      if (!raw) return;
+      const m = JSON.parse(raw);
+      if (m && m.key === session.key) {
+        sync.rev = Math.max(0, Math.floor(Number(m.rev) || 0));
+        sync.updatedAt = Math.max(0, Number(m.updatedAt) || 0);
+        sync.lastSyncedAt = Math.max(0, Number(m.lastSyncedAt) || 0);
+        sync.dirty = !!m.dirty;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function syncDetailText() {
+    if (sync.status === 'error') return 'クラウドと同期できませんでした。通信環境を確認して、もう一度お試しください。変更はこの端末に保存されています。';
+    if (sync.status === 'offline') return 'オフラインのため、変更はこの端末に保存されています。オンラインになると自動で同期します。';
+    return '';
+  }
+
+  function updateSyncUI() {
+    const label = SYNC_LABELS[sync.status] || '';
+    $$('[data-sync-pill]').forEach(el => {
+      el.className = `sync-pill is-${sync.status}`;
+      el.innerHTML = `<span class="sync-dot" aria-hidden="true"></span><span>${esc(label)}</span>`;
+      if (el.tagName === 'BUTTON') el.setAttribute('aria-label', `クラウド同期：${label}。マイページで詳細を確認`);
+    });
+    $$('[data-sync-time]').forEach(el => {
+      el.textContent = sync.lastSyncedAt
+        ? `最終同期 ${formatSessionDate(new Date(sync.lastSyncedAt).toISOString())}`
+        : (session ? 'まだ同期していません' : '');
+    });
+    $$('[data-sync-detail]').forEach(el => {
+      const text = syncDetailText();
+      el.textContent = text;
+      el.hidden = !text;
+    });
+  }
+
+  function setSyncStatus(status) {
+    sync.status = status;
+    updateSyncUI();
+    if (status === 'error') {
+      if (session && !sync.errorToastShown) {
+        sync.errorToastShown = true;
+        toast('クラウドと同期できませんでした。通信環境を確認してください', 'error');
+      }
+    } else if (status === 'synced') {
+      sync.errorToastShown = false;
+    }
+  }
+
+  function schedulePush() {
+    if (!session) return;
+    sync.dirty = true;
+    sync.changeSeq += 1;
+    saveSyncMeta();
+    if (sync.status !== 'syncing') setSyncStatus('pending');
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(() => {
+      sync.timer = null;
+      pushNow().catch(() => {});
+    }, 650);
+  }
+
+  function scheduleRetry(ms) {
+    clearTimeout(sync.retryTimer);
+    sync.retryTimer = setTimeout(() => {
+      if (!session) return;
+      if (sync.dirty) pushNow().catch(() => {});
+      else pullNow().catch(() => {});
+    }, ms);
+  }
+
+  async function pushNow() {
+    if (!session) return false;
+    if (sync.pushing) return false;
+    clearTimeout(sync.timer);
+    sync.timer = null;
+    if (!navigator.onLine) {
+      setSyncStatus('offline');
+      scheduleRetry(6000);
+      return false;
+    }
+    sync.pushing = true;
+    const seq = sync.changeSeq;
+    setSyncStatus('syncing');
+    const record = { v: 1, app: 'KOTOBA', rev: sync.rev + 1, updatedAt: Date.now(), state };
+    try {
+      await cloud.push(session.key, record);
+      sync.rev = record.rev;
+      sync.updatedAt = record.updatedAt;
+      sync.lastSyncedAt = Date.now();
+      sync.pushing = false;
+      if (sync.changeSeq === seq) {
+        sync.dirty = false;
+        saveSyncMeta();
+        setSyncStatus('synced');
+      } else {
+        sync.dirty = true;
+        saveSyncMeta();
+        schedulePush();
+      }
+      return true;
+    } catch (err) {
+      sync.pushing = false;
+      sync.dirty = true;
+      saveSyncMeta();
+      setSyncStatus('error');
+      scheduleRetry(8000);
+      return false;
+    }
+  }
+
+  async function pullNow(opts = {}) {
+    if (!session) return { ok: false };
+    if (sync.pushing) return { ok: false, skipped: true };
+    if (sync.dirty || sync.timer) {
+      const ok = await pushNow();
+      if (!ok || !opts.force) return { ok, pushed: true };
+    }
+    if (!navigator.onLine) {
+      setSyncStatus('offline');
+      return { ok: false };
+    }
+    if (!opts.force && (ui.study || ui.modal)) return { ok: false, skipped: true };
+    const showBusy = !!opts.force || !!opts.manual;
+    if (showBusy) setSyncStatus('syncing');
+    try {
+      const remote = await cloud.pull(session.key);
+      if (remote && remote.state && Number(remote.updatedAt) > sync.updatedAt) {
+        const normalized = normalizeState(remote.state);
+        if (normalized) {
+          state = normalized;
+          writeLocalState();
+          sync.rev = Math.max(0, Math.floor(Number(remote.rev) || 0));
+          sync.updatedAt = Math.max(0, Number(remote.updatedAt) || 0);
+          sync.lastSyncedAt = Date.now();
+          sync.dirty = false;
+          sync.errorToastShown = false;
+          saveSyncMeta();
+          sync.status = 'synced';
+          updateSyncUI();
+          refreshCurrentView();
+          return { ok: true, adopted: true };
+        }
+      }
+      if (!remote && !opts.noCreate) {
+        const ok = await pushNow();
+        return { ok, adopted: false };
+      }
+      sync.lastSyncedAt = Date.now();
+      sync.errorToastShown = false;
+      saveSyncMeta();
+      setSyncStatus('synced');
+      return { ok: true, adopted: false };
+    } catch (err) {
+      setSyncStatus('error');
+      scheduleRetry(8000);
+      return { ok: false };
+    }
+  }
+
+  function flushOnLeave() {
+    if (!session || !sync.dirty || sync.pushing) return;
+    try {
+      cloud.pushBeacon(session.key, { v: 1, app: 'KOTOBA', rev: sync.rev + 1, updatedAt: Date.now(), state });
+    } catch (e) { /* ignore */ }
+  }
+
+  function refreshCurrentView() {
+    if (!session || !booted) return;
+    const r = ui.route;
+    if (!r || r.name === '__init__' || r.name === 'study') return;
+    if (r.name === 'group') {
+      if (getGroup(r.id)) renderGroup(r.id);
+      else renderRoute();
+      return;
+    }
+    if (r.name === 'stats') { renderStats(); return; }
+    if (r.name === 'profile') { renderProfile(); return; }
+    renderHome();
+  }
+
+  /* ---------- Login screen ---------- */
+  function setAuthMode(on) {
+    document.body.classList.toggle('auth-mode', on);
+  }
+
+  function renderLogin() {
+    document.title = 'ログイン | KOTOBA';
+    setAuthMode(true);
+    document.body.classList.remove('study-mode');
+    fabEl.classList.add('is-hidden');
+    $$('[data-nav]').forEach(a => {
+      a.classList.remove('is-active');
+      a.removeAttribute('aria-current');
+    });
+
+    const guest = readLocalStateRaw();
+    const guestGroups = guest ? guest.groups.length : 0;
+    const guestWords = guest ? guest.groups.reduce((n, g) => n + g.words.length, 0) : 0;
+    const migrateNote = guest ? `<p class="login-migrate">${icon('info', 15)}<span>${guestGroups > 0
+      ? `この端末の単語帳（${guestGroups}冊・${guestWords}語）は、はじめてログインするIDに引き継がれます。`
+      : 'この端末のデータは、はじめてログインするIDに引き継がれます。'}</span></p>` : '';
+
+    appEl.innerHTML = `<section class="view login-view" aria-labelledby="login-title">
+      <div class="login-shell">
+        <div class="login-visual" aria-hidden="true">
+          <div class="login-books">
+            <div class="book theme-ocean lb1"><span class="book-title">English</span>${MASCOT_SVG}</div>
+            <div class="book theme-tangerine lb2"><span class="book-title">My Words</span>${MASCOT_SVG}</div>
+            <div class="book theme-sakura lb3"><span class="book-title">Travel</span>${MASCOT_SVG}</div>
+          </div>
+          <div class="login-visual-copy">
+            <p class="eyebrow">KOTOBA — ことばの手帖</p>
+            <p class="login-quote">覚えたい言葉を、<br>自分だけの一冊に。</p>
+            <p class="login-quote-sub">IDひとつで、どの端末からでも同じ単語帳を。</p>
+          </div>
+        </div>
+
+        <div class="login-card">
+          <div class="login-brand">
+            <span class="brand-mark">K</span>
+            <span class="brand-text"><strong>KOTOBA</strong><small>単語帳</small></span>
+          </div>
+          <p class="eyebrow">WELCOME</p>
+          <h1 id="login-title">IDでログイン</h1>
+          <p class="login-lead">IDを設定するだけで、どの端末からでも同じ単語帳を使えます。パスワードは不要です。</p>
+
+          <form id="login-form" novalidate>
+            <div class="field login-field" id="login-id-field">
+              <label for="login-id">ログインID <small>3〜24文字</small></label>
+              <div class="login-input-wrap">
+                <span class="login-input-ico" aria-hidden="true">${icon('user', 18)}</span>
+                <input class="input" id="login-id" name="login-id" type="text" inputmode="latin" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="24" placeholder="例：kotoba-hanako" aria-describedby="login-id-hint login-id-error" enterkeyhint="go">
+              </div>
+              <p class="login-hint" id="login-id-hint">半角英数字・ハイフン・アンダースコア。大文字・小文字は区別しません。</p>
+              <p class="field-error" id="login-id-error" role="alert"></p>
+            </div>
+            <p class="login-form-error" id="login-error" role="alert" hidden></p>
+            <button type="submit" class="btn btn-primary btn-lg btn-block login-submit" id="login-submit">ログインする</button>
+          </form>
+
+          <ul class="login-notes">
+            <li>${icon('check', 15)}<span>はじめてのIDは、そのまま新規登録になります。</span></li>
+            <li>${icon('check', 15)}<span>すでに使っているIDなら、保存されている単語帳がそのまま読み込まれます。</span></li>
+            <li>${icon('info', 15)}<span>IDは合言葉です。他人に教えると単語帳を見られてしまうので、推測されにくいIDにしてください。</span></li>
+          </ul>
+          ${migrateNote}
+        </div>
+      </div>
+    </section>`;
+
+    const input = document.getElementById('login-id');
+    if (input) window.requestAnimationFrame(() => input.focus({ preventScroll: true }));
+  }
+
+  function setLoginBusy(busy) {
+    sync.authBusy = busy;
+    const form = document.getElementById('login-form');
+    if (!form) return;
+    const btn = form.querySelector('#login-submit');
+    const input = form.querySelector('#login-id');
+    if (btn) {
+      btn.disabled = busy;
+      btn.classList.toggle('is-loading', busy);
+      btn.textContent = busy ? '確認中…' : 'ログインする';
+    }
+    if (input) input.disabled = busy;
+  }
+
+  function showLoginFormError(message) {
+    const el = document.getElementById('login-error');
+    if (!el) return;
+    el.textContent = message;
+    el.hidden = !message;
+  }
+
+  function confirmAsync(opts) {
+    return new Promise(resolve => {
+      let settled = false;
+      const done = value => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      openConfirm({
+        ...opts,
+        onConfirm: () => done(true),
+        onCancel: () => done(false)
+      });
+    });
+  }
+
+  async function submitLogin(form) {
+    if (sync.authBusy) return;
+    const input = form.querySelector('#login-id');
+    const id = cloud.normalizeId(input ? input.value : '');
+    const invalid = cloud.validateId(id);
+    if (invalid) {
+      setFieldError('login-id-field', 'login-id-error', invalid);
+      if (input) input.focus();
+      return;
+    }
+    if (input) clearFieldError(input);
+    showLoginFormError('');
+    setLoginBusy(true);
+
+    let key;
+    let remote;
+    try {
+      key = await cloud.keyForId(id);
+      remote = await cloud.pull(key);
+    } catch (e) {
+      setLoginBusy(false);
+      showLoginFormError('ログインできませんでした。通信環境を確認して、もう一度お試しください。');
+      return;
+    }
+
+    const guest = readLocalStateRaw();
+    let remoteState = null;
+    if (remote && remote.state) {
+      remoteState = normalizeState(remote.state);
+      if (!remoteState) {
+        setLoginBusy(false);
+        showLoginFormError('このIDのデータを読み込めませんでした。IDを確認して、もう一度お試しください。');
+        return;
+      }
+    }
+
+    if (remoteState && guest) {
+      setLoginBusy(false);
+      const proceed = await confirmAsync({
+        title: 'この端末のデータを置き換えますか？',
+        message: `ID「${id}」にはすでに単語帳があります。ログインすると、この端末にある単語帳（${guest.groups.length}冊）はIDのデータに置き換わります。`,
+        confirmLabel: 'ログインして置き換える',
+        cancelLabel: 'キャンセル',
+        danger: false,
+        iconName: 'cloud'
+      });
+      if (!proceed) return;
+      setLoginBusy(true);
+    }
+
+    await finishLogin(id, key, remoteState, remote, guest);
+  }
+
+  async function finishLogin(id, key, remoteState, remoteRecord, guest) {
+    const isNew = !remoteState;
+    let migrated = false;
+    let nextState;
+    if (isNew) {
+      if (guest) {
+        nextState = guest;
+        migrated = guest.groups.length > 0;
+      } else {
+        nextState = createInitialState();
+      }
+    } else {
+      nextState = remoteState;
+    }
+
+    session = { id, key };
+    saveSession();
+    state = nextState;
+    writeLocalState();
+    ui.study = null;
+    ui.homeQuery = '';
+    ui.wordQuery = '';
+    sync.rev = isNew ? 0 : Math.max(0, Math.floor(Number(remoteRecord.rev) || 0));
+    sync.updatedAt = isNew ? 0 : Math.max(0, Number(remoteRecord.updatedAt) || 0);
+    sync.lastSyncedAt = isNew ? 0 : Date.now();
+    sync.dirty = false;
+    sync.changeSeq = 0;
+    sync.pushing = false;
+    sync.errorToastShown = false;
+    clearTimeout(sync.timer);
+    clearTimeout(sync.retryTimer);
+    sync.timer = null;
+    sync.retryTimer = null;
+    saveSyncMeta();
+
+    booted = true;
+    bootFailed = false;
+    setAuthMode(false);
+    setLoginBusy(false);
+
+    if (isNew) {
+      setSyncStatus('pending');
+      await pushNow();
+    } else {
+      setSyncStatus('synced');
+    }
+
+    const last = getGroup(state.lastGroupId);
+    const target = last ? `#/group/${encodeURIComponent(last.id)}` : '#/home';
+    if (location.hash === target) renderRoute();
+    else location.hash = target;
+
+    if (isNew) {
+      if (migrated) toast(`この端末の単語帳をID「${id}」に引き継ぎました`);
+      else toast(`ID「${id}」でログインをはじめました`);
+    } else {
+      toast(`ID「${id}」でログインしました`);
+    }
+  }
+
+  function requestLogout() {
+    if (!session) return;
+    const id = session.id;
+    openConfirm({
+      title: 'ログアウトしますか？',
+      message: `ID「${id}」の単語帳はクラウドに保存されたままです。この端末からはログアウトします。`,
+      confirmLabel: 'ログアウト',
+      cancelLabel: 'キャンセル',
+      iconName: 'logout',
+      danger: false,
+      onConfirm: async () => {
+        if (sync.dirty) {
+          try { await pushNow(); } catch (e) { /* ignore */ }
+        }
+        clearTimeout(sync.timer);
+        clearTimeout(sync.retryTimer);
+        sync.timer = null;
+        sync.retryTimer = null;
+        session = null;
+        saveSession();
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(SYNC_KEY);
+        } catch (e) { /* ignore */ }
+        state = createInitialState();
+        booted = false;
+        bootFailed = false;
+        ui.study = null;
+        ui.homeQuery = '';
+        ui.wordQuery = '';
+        sync.rev = 0;
+        sync.updatedAt = 0;
+        sync.lastSyncedAt = 0;
+        sync.dirty = false;
+        sync.changeSeq = 0;
+        sync.pushing = false;
+        sync.status = 'off';
+        sync.errorToastShown = false;
+        history.replaceState(null, '', '#/home');
+        renderRoute();
+        toast('ログアウトしました');
+      }
+    });
+  }
+
+  async function copyLoginId() {
+    if (!session) return;
+    const id = session.id;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(id);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = id;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('copy failed');
+      }
+      toast('IDをコピーしました');
+    } catch (e) {
+      toast('コピーできませんでした。IDを長押しして選択してください', 'error');
+    }
+  }
+
+  async function manualSync(btn) {
+    if (!session) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-loading');
+    }
+    sync.errorToastShown = true;
+    let result;
+    if (sync.dirty || sync.timer) result = { ok: await pushNow(), adopted: false };
+    else result = await pullNow({ force: true, manual: true });
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove('is-loading');
+    }
+    if (result && result.ok) {
+      toast(result.adopted ? '最新のデータを読み込みました' : 'クラウドと同期しました');
+    } else if (result && result.skipped) {
+      toast('しばらくしてからもう一度お試しください', 'error');
+    } else {
+      toast('同期できませんでした。通信環境を確認してください', 'error');
+    }
+    updateSyncUI();
+  }
+
+  /* ---------- Boot without local cache (e.g. cleared site data) ---------- */
+  async function bootFromCloud() {
+    if (!session) return false;
+    try {
+      const remote = await cloud.pull(session.key);
+      if (remote && remote.state) {
+        const normalized = normalizeState(remote.state);
+        if (!normalized) return false;
+        state = normalized;
+        writeLocalState();
+        sync.rev = Math.max(0, Math.floor(Number(remote.rev) || 0));
+        sync.updatedAt = Math.max(0, Number(remote.updatedAt) || 0);
+        sync.lastSyncedAt = Date.now();
+        sync.dirty = false;
+        sync.errorToastShown = false;
+        saveSyncMeta();
+        return true;
+      }
+      state = createInitialState();
+      writeLocalState();
+      sync.rev = 0;
+      sync.updatedAt = 0;
+      sync.dirty = true;
+      sync.changeSeq = 1;
+      saveSyncMeta();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function renderBootView(kind) {
+    setAuthMode(true);
+    document.title = 'KOTOBA — 単語帳';
+    fabEl.classList.add('is-hidden');
+    if (kind === 'loading') {
+      appEl.innerHTML = `<section class="view boot-view" aria-busy="true">
+        <div class="boot-card">
+          <span class="boot-spinner" aria-hidden="true"></span>
+          <h1>単語帳を読み込んでいます</h1>
+          <p>ID「${esc(session ? session.id : '')}」のデータをクラウドから取得しています。</p>
+        </div>
+      </section>`;
+    } else {
+      appEl.innerHTML = `<section class="view boot-view">
+        <div class="boot-card">
+          <div class="boot-ico" aria-hidden="true">${icon('cloud', 28)}</div>
+          <h1>単語帳を読み込めませんでした</h1>
+          <p>通信環境を確認して再試行してください。単語帳はIDに紐づけてクラウドに保存されているので、データはそのまま残っています。</p>
+          <div class="boot-actions">
+            <button type="button" class="btn btn-primary btn-lg" data-boot-retry>再試行</button>
+            <button type="button" class="btn btn-outline btn-lg" data-logout>ログアウト</button>
+          </div>
+        </div>
+      </section>`;
+    }
+  }
+
+  async function retryBoot() {
+    if (!session) return;
+    renderBootView('loading');
+    const ok = await bootFromCloud();
+    if (!ok) {
+      bootFailed = true;
+      renderBootView('error');
+      return;
+    }
+    booted = true;
+    bootFailed = false;
+    setAuthMode(false);
+    routeInitialHash();
+    renderRoute();
+    if (sync.dirty) pushNow().catch(() => {});
+    else pullNow({ force: true }).catch(() => {});
+  }
+
+  function routeInitialHash() {
+    const hash = location.hash;
+    if (!hash || hash === '#' || hash === '#/') {
+      const last = getGroup(state.lastGroupId);
+      const initial = last ? `#/group/${encodeURIComponent(last.id)}` : '#/home';
+      history.replaceState(null, '', initial);
     }
   }
 
@@ -413,6 +1080,18 @@
   function renderRoute() {
     let route = parseRoute();
 
+    if (!session) {
+      ui.study = null;
+      if (ui.modal) closeModalSilent();
+      renderLogin();
+      return;
+    }
+    if (!booted) {
+      renderBootView(bootFailed ? 'error' : 'loading');
+      return;
+    }
+    setAuthMode(false);
+
     if (route.name !== 'study' && ui.study) {
       if (ui.study.phase !== 'result') rollbackStudy(ui.study);
       ui.study = null;
@@ -442,7 +1121,12 @@
       }
       if (state.lastGroupId !== g.id) {
         state.lastGroupId = g.id;
-        saveState();
+        if (initialSyncing) {
+          bootLocalTouched = true;
+          writeLocalState();
+        } else {
+          saveState();
+        }
       }
     }
 
@@ -608,6 +1292,7 @@
           <p class="eyebrow">MY VOCABULARY</p>
           <h1>単語帳グループ</h1>
           <p class="lead">覚えたい言葉を、自分だけの一冊に。</p>
+          <button type="button" class="sync-pill is-${sync.status}" data-sync-pill data-goto-profile><span class="sync-dot" aria-hidden="true"></span><span>${esc(SYNC_LABELS[sync.status] || '')}</span></button>
         </div>
         <div class="today-chip" aria-label="今日の学習">
           <span class="today-ico">${icon('calendar', 19)}</span>
@@ -817,10 +1502,14 @@
 
   function closeModal(restoreFocus = true) {
     if (!ui.modal) return;
+    const closing = ui.modal;
     const returnTo = ui.modalReturnFocus;
     closeModalSilent();
     if (restoreFocus && returnTo && document.contains(returnTo)) {
       try { returnTo.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+    if (closing.type === 'confirm' && !closing.confirmed && typeof closing.onCancel === 'function') {
+      closing.onCancel();
     }
   }
 
@@ -1411,7 +2100,8 @@
       cancelLabel: opts.cancelLabel || 'キャンセル',
       danger: opts.danger !== false,
       iconName: opts.iconName || 'trash',
-      onConfirm: opts.onConfirm || null
+      onConfirm: opts.onConfirm || null,
+      onCancel: opts.onCancel || null
     });
   }
 
@@ -1616,7 +2306,9 @@
       const w = getWord(g, snap.wordId);
       if (w) w.stats = { seen: snap.seen, correct: snap.correct };
     });
-    saveState();
+    // Restoring the pre-study snapshot only reverts local progress; do not push,
+    // so changes made on other devices while studying are not overwritten.
+    writeLocalState();
   }
 
   function applyWordResult(groupId, q, isCorrect) {
@@ -2115,19 +2807,21 @@
     const totalGroups = state.groups.length;
     const totalWords = state.groups.reduce((sum, g) => sum + g.words.length, 0);
     const sessionCount = state.sessions.length;
+    const loginId = session ? session.id : '';
+    const avatar = loginId ? loginId.slice(0, 1).toUpperCase() : 'K';
 
     appEl.innerHTML = `<section class="view profile-view">
       <header class="page-head">
         <p class="eyebrow">MY PAGE</p>
         <h1>マイページ</h1>
-        <p class="lead">CSVの書式やデータの管理はこちら。</p>
+        <p class="lead">アカウントとクラウド同期、CSVの書式やデータの管理はこちら。</p>
       </header>
 
       <div class="profile-card">
-        <div class="profile-avatar" aria-hidden="true">K</div>
+        <div class="profile-avatar" aria-hidden="true">${esc(avatar)}</div>
         <div class="profile-info">
-          <h2>ことば学習者</h2>
-          <p>単語帳と学習履歴は、このブラウザの中に保存されています。</p>
+          <h2>${esc(loginId)}</h2>
+          <p>このIDで、どの端末からでも同じ単語帳を使えます。</p>
           <div class="profile-summary">
             <span><strong>${totalGroups}</strong>冊の単語帳</span>
             <span><strong>${totalWords}</strong>語</span>
@@ -2135,6 +2829,28 @@
           </div>
         </div>
       </div>
+
+      <section class="panel account-panel" aria-labelledby="account-title">
+        <h2 id="account-title">アカウントとクラウド同期</h2>
+        <p class="panel-desc">単語帳と学習履歴は、ログインIDに紐づけてクラウドに保存されます。別の端末で同じIDを入力すると、続きからそのまま使えます。</p>
+        <div class="account-id-row">
+          <div class="account-id-box">
+            <span class="account-id-label">ログインID</span>
+            <strong class="account-id-value" data-account-id>${esc(loginId)}</strong>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" data-copy-id>${icon('copy', 16)} IDをコピー</button>
+        </div>
+        <div class="account-sync-row">
+          <span class="sync-pill is-${sync.status}" data-sync-pill><span class="sync-dot" aria-hidden="true"></span><span>${esc(SYNC_LABELS[sync.status] || '')}</span></span>
+          <span class="sync-time" data-sync-time></span>
+        </div>
+        <p class="sync-detail" data-sync-detail hidden></p>
+        <div class="account-actions">
+          <button type="button" class="btn btn-outline" data-sync-now>${icon('rotate', 17)} 今すぐ同期</button>
+          <button type="button" class="btn btn-danger-soft" data-logout>${icon('logout', 17)} ログアウト</button>
+        </div>
+        <p class="data-note">※ IDは合言葉です。IDを知っている人は誰でもこの単語帳を見られます。大切なデータは「エクスポート」でバックアップしてください。</p>
+      </section>
 
       <div class="profile-grid">
         <section class="panel">
@@ -2153,7 +2869,7 @@ hobby,趣味</pre>
 
         <section class="panel">
           <h2>データ管理</h2>
-          <p class="panel-desc">この端末のブラウザに保存されたデータを、書き出したり読み込んだりできます。</p>
+          <p class="panel-desc">単語帳をJSONファイルとして書き出したり、読み込んだりできます。インポートした内容はクラウドにも同期されます。</p>
           <div class="data-actions">
             <button type="button" class="btn btn-outline" data-export-data>${icon('download', 17)} エクスポート</button>
             <button type="button" class="btn btn-outline" data-import-data>${icon('upload', 17)} インポート</button>
@@ -2161,12 +2877,13 @@ hobby,趣味</pre>
             <button type="button" class="btn btn-danger-soft" data-reset-data>${icon('trash', 17)} すべて削除</button>
           </div>
           <input type="file" id="json-file" class="visually-hidden" accept=".json,application/json">
-          <p class="data-note">※ データはサーバーに送信されません。ブラウザのデータを消去すると、単語帳も消去されます。</p>
+          <p class="data-note">※ 「すべて削除」はクラウドに同期されているデータも削除します。取り消せないのでご注意ください。</p>
         </section>
       </div>
 
       <p class="app-foot">KOTOBA — ちりも積もれば山となる。</p>
     </section>`;
+    updateSyncUI();
   }
 
   function exportData() {
@@ -2230,7 +2947,7 @@ hobby,趣味</pre>
   function requestResetData() {
     openConfirm({
       title: 'すべてのデータを削除しますか？',
-      message: '単語帳・単語・学習履歴がすべて削除されます。この操作は取り消せません。',
+      message: '単語帳・単語・学習履歴がすべて削除されます。クラウドに同期されているデータも削除され、元に戻すことはできません。',
       confirmLabel: 'すべて削除する',
       iconName: 'trash',
       onConfirm: () => {
@@ -2298,7 +3015,9 @@ hobby,趣味</pre>
     }
 
     if (btn.matches('[data-confirm-action]')) {
-      const action = ui.modal && ui.modal.type === 'confirm' ? ui.modal.onConfirm : null;
+      const modal = ui.modal;
+      const action = modal && modal.type === 'confirm' ? modal.onConfirm : null;
+      if (modal) modal.confirmed = true;
       closeModal(false);
       if (typeof action === 'function') action();
       return;
@@ -2501,6 +3220,31 @@ hobby,趣味</pre>
 
     if (btn.matches('[data-reset-data]')) {
       requestResetData();
+      return;
+    }
+
+    if (btn.matches('[data-goto-profile]')) {
+      navigate('#/profile');
+      return;
+    }
+
+    if (btn.matches('[data-copy-id]')) {
+      copyLoginId();
+      return;
+    }
+
+    if (btn.matches('[data-sync-now]')) {
+      manualSync(btn);
+      return;
+    }
+
+    if (btn.matches('[data-logout]')) {
+      requestLogout();
+      return;
+    }
+
+    if (btn.matches('[data-boot-retry]')) {
+      retryBoot();
     }
   }
 
@@ -2546,6 +3290,12 @@ hobby,趣味</pre>
 
     if (t.id === 'word-term' || t.id === 'word-meaning') {
       clearFieldError(t);
+      return;
+    }
+
+    if (t.id === 'login-id') {
+      clearFieldError(t);
+      showLoginFormError('');
     }
   }
 
@@ -2579,6 +3329,9 @@ hobby,趣味</pre>
     } else if (form.id === 'typing-form') {
       e.preventDefault();
       submitTyping();
+    } else if (form.id === 'login-form') {
+      e.preventDefault();
+      submitLogin(form);
     }
   }
 
@@ -2687,7 +3440,7 @@ hobby,趣味</pre>
   /* ========================================================================
      Init
      ======================================================================== */
-  function init() {
+  async function init() {
     $$('[data-icon]').forEach(el => {
       const name = el.dataset.icon;
       el.innerHTML = icon(name, name === 'plus' ? 24 : 21);
@@ -2703,14 +3456,74 @@ hobby,趣味</pre>
     document.addEventListener('drop', handleDrop);
     window.addEventListener('hashchange', handleHashChange);
 
-    const hash = location.hash;
-    if (!hash || hash === '#' || hash === '#/') {
-      const last = getGroup(state.lastGroupId);
-      const initial = last ? `#/group/${encodeURIComponent(last.id)}` : '#/home';
-      history.replaceState(null, '', initial);
+    // Cloud sync lifecycle hooks
+    window.addEventListener('online', () => {
+      if (!session) return;
+      if (sync.dirty) pushNow().catch(() => {});
+      else pullNow().catch(() => {});
+    });
+    window.addEventListener('offline', () => {
+      if (session) setSyncStatus('offline');
+    });
+    window.addEventListener('pagehide', flushOnLeave);
+    document.addEventListener('visibilitychange', () => {
+      if (!session) return;
+      if (document.hidden) { flushOnLeave(); return; }
+      if (sync.dirty) pushNow().catch(() => {});
+      else pullNow().catch(() => {});
+    });
+    window.addEventListener('focus', () => {
+      if (!session || document.hidden || ui.study || ui.modal) return;
+      if (sync.dirty) pushNow().catch(() => {});
+      else pullNow().catch(() => {});
+    });
+    window.setInterval(() => {
+      if (!session || document.hidden || !navigator.onLine) return;
+      if (ui.study || ui.modal) return;
+      if (sync.dirty) pushNow().catch(() => {});
+      else pullNow().catch(() => {});
+    }, 20000);
+
+    if (session) {
+      loadSyncMeta();
+      if (readLocalStateRaw()) {
+        booted = true;
+        setAuthMode(false);
+        initialSyncing = true;
+        routeInitialHash();
+        renderRoute();
+        // Pull the latest cloud state before any local change is pushed,
+        // so stale cache on this device cannot overwrite newer data.
+        let initialOk = false;
+        if (sync.dirty) initialOk = await pushNow();
+        else initialOk = (await pullNow({ force: true })).ok;
+        initialSyncing = false;
+        if (bootLocalTouched) {
+          bootLocalTouched = false;
+          // Only propagate the view change after a successful sync; if we are
+          // offline, wait for the next real edit so a stale cache cannot win.
+          if (initialOk && !sync.dirty) schedulePush();
+        }
+        return;
+      }
+      renderBootView('loading');
+      const ok = await bootFromCloud();
+      if (!ok) {
+        bootFailed = true;
+        renderBootView('error');
+        return;
+      }
+      booted = true;
+      setAuthMode(false);
     }
 
+    routeInitialHash();
     renderRoute();
+
+    if (session) {
+      if (sync.dirty) pushNow().catch(() => {});
+      else pullNow({ force: true }).catch(() => {});
+    }
   }
 
   init();
