@@ -998,6 +998,18 @@ img, svg { display: block; }
 }
 .word-mastery.correct { background: var(--green-soft); color: var(--green-deep); }
 .word-mastery.seen { background: var(--orange-soft); color: var(--orange-deep); }
+.word-mastery.weak {
+  width: auto;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
 .word-mastery .icon { width: 12px; height: 12px; stroke-width: 2.6; }
 .word-mastery.seen i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: block; }
 .word-actions { flex-shrink: 0; display: flex; gap: 1px; margin-top: -2px; }
@@ -1420,7 +1432,8 @@ img, svg { display: block; }
 .segmented button.is-selected { background: #fff; color: var(--orange-deep); box-shadow: 0 2px 6px rgba(60, 40, 20, .08); }
 
 .count-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.count-chip {
+.count-chip,
+.scope-chip {
   padding: 8px 11px;
   border: 1.5px solid var(--line);
   border-radius: 11px;
@@ -1431,9 +1444,13 @@ img, svg { display: block; }
   white-space: nowrap;
   transition: border-color .16s, background .16s, color .16s;
 }
-.count-chip:hover:not(:disabled) { border-color: #F3B171; }
-.count-chip.is-selected { border-color: var(--orange); background: var(--orange-soft); color: var(--orange-deep); }
-.count-chip:disabled { opacity: .36; cursor: not-allowed; }
+.count-chip:hover:not(:disabled),
+.scope-chip:hover:not(:disabled) { border-color: #F3B171; }
+.count-chip.is-selected,
+.scope-chip.is-selected { border-color: var(--orange); background: var(--orange-soft); color: var(--orange-deep); }
+.count-chip:disabled,
+.scope-chip:disabled { opacity: .36; cursor: not-allowed; }
+.scope-chip b { font-family: var(--font-num); font-weight: 700; }
 
 /* ==========================================================================
    Study session

@@ -32,6 +32,11 @@
     card: { label: 'カード', icon: 'cards', desc: 'めくって確認' },
     typing: { label: 'タイピング', icon: 'keyboard', desc: '入力して定着' }
   };
+  const SCOPE_META = {
+    all: { label: 'すべて', desc: '収録されているすべての単語から出題します。' },
+    weak: { label: '苦手だけ', desc: '正答率が低い単語や、直近で間違えた単語だけを出題します。' },
+    wrong: { label: '間違えた単語だけ', desc: '直近の学習で間違えた単語だけを出題します。' }
+  };
   const CONFETTI_COLORS = ['#F5820B', '#FFB35E', '#4E8DF5', '#63BE3B', '#F26D9C', '#8B6BE8', '#F5B300'];
 
   /* ========================================================================
@@ -153,12 +158,16 @@
   /* ========================================================================
      Seed data
      ======================================================================== */
+  function makeStats() {
+    return { seen: 0, correct: 0, streak: 0, lastResult: null, lastAt: null };
+  }
+
   function makeWord(term, meaning, pos) {
-    return { id: uid('w'), term, meaning, pos: pos || '', stats: { seen: 0, correct: 0 }, createdAt: Date.now() };
+    return { id: uid('w'), term, meaning, pos: pos || '', stats: makeStats(), createdAt: Date.now() };
   }
 
   function makeSeedWord(id, term, meaning, pos) {
-    return { id, term, meaning, pos: pos || '', stats: { seen: 0, correct: 0 }, createdAt: Date.now() };
+    return { id, term, meaning, pos: pos || '', stats: makeStats(), createdAt: Date.now() };
   }
 
   function seedGroups() {
@@ -236,6 +245,47 @@
   /* ========================================================================
      State normalization & persistence
      ======================================================================== */
+  function normalizeWordStats(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const seen = Math.max(0, Math.floor(Number(src.seen) || 0));
+    const correct = Math.min(seen, Math.max(0, Math.floor(Number(src.correct) || 0)));
+    const wrong = seen - correct;
+    let lastResult = src.lastResult === 'correct' || src.lastResult === 'wrong' ? src.lastResult : null;
+    if (!lastResult && seen > 0) {
+      // 旧データには直近の結果がないため、全問不正解・全問正解の場合だけ補完する
+      if (correct === 0) lastResult = 'wrong';
+      else if (wrong === 0) lastResult = 'correct';
+    }
+    let streak;
+    if (src.streak !== undefined && src.streak !== null && Number.isFinite(Number(src.streak))) {
+      streak = Math.max(0, Math.floor(Number(src.streak)));
+    } else if (lastResult === 'correct') {
+      streak = wrong === 0 ? correct : 1;
+    } else {
+      streak = 0;
+    }
+    if (streak > correct) streak = correct;
+    const lastAt = Number.isFinite(Number(src.lastAt)) && Number(src.lastAt) > 0 ? Number(src.lastAt) : null;
+    return { seen, correct, streak, lastResult, lastAt };
+  }
+
+  function wordStats(word) {
+    return normalizeWordStats(word && word.stats);
+  }
+
+  // 直近の解答が不正解だった単語（「出来なかった単語」）
+  function isWrongWord(word) {
+    const st = wordStats(word);
+    return st.seen > 0 && st.lastResult === 'wrong';
+  }
+
+  // 苦手な単語: 直近で間違えた、または正答率が60%未満の単語
+  function isWeakWord(word) {
+    const st = wordStats(word);
+    if (st.seen === 0) return false;
+    return st.lastResult === 'wrong' || (st.correct / st.seen) < 0.6;
+  }
+
   function normalizeState(raw) {
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.groups)) return null;
 
@@ -252,10 +302,7 @@
           term,
           meaning,
           pos: typeof w.pos === 'string' ? w.pos.slice(0, 20) : '',
-          stats: {
-            seen: Math.max(0, Math.floor(Number(w.stats && w.stats.seen) || 0)),
-            correct: Math.max(0, Math.floor(Number(w.stats && w.stats.correct) || 0))
-          },
+          stats: normalizeWordStats(w.stats),
           createdAt: Number(w.createdAt) || Date.now()
         };
       }).filter(Boolean) : [];
@@ -293,6 +340,7 @@
         groupId: typeof s.groupId === 'string' ? s.groupId : '',
         groupTitle: String(s.groupTitle ?? '単語帳').slice(0, 60),
         mode: MODE_META[s.mode] ? s.mode : 'quiz',
+        scope: s.scope === 'weak' || s.scope === 'wrong' ? s.scope : 'all',
         correct,
         total,
         score: Math.round((correct / total) * 100),
@@ -1018,8 +1066,10 @@
     const total = group.words.length;
     const studied = group.words.filter(w => (w.stats && w.stats.seen) > 0).length;
     const correct = group.words.filter(w => (w.stats && w.stats.correct) > 0).length;
+    const weak = group.words.filter(isWeakWord).length;
+    const wrong = group.words.filter(isWrongWord).length;
     const progress = total ? Math.round((studied / total) * 100) : 0;
-    return { total, studied, correct, progress };
+    return { total, studied, correct, weak, wrong, progress };
   }
 
   function themeOf(group) {
@@ -1314,11 +1364,12 @@
      Group detail
      ======================================================================== */
   function masteryHtml(word) {
-    const seen = word.stats && word.stats.seen;
-    const correct = word.stats && word.stats.correct;
-    if (correct > 0) return `<span class="word-mastery correct" title="正解済み" aria-label="正解済み">${icon('check', 12)}</span>`;
-    if (seen > 0) return `<span class="word-mastery seen" title="学習済み" aria-label="学習済み"><i></i></span>`;
-    return '';
+    const st = wordStats(word);
+    if (st.seen === 0) return '';
+    const acc = Math.round((st.correct / st.seen) * 100);
+    if (isWeakWord(word)) return `<span class="word-mastery weak" title="苦手（正答率 ${acc}%）" aria-label="苦手">苦手</span>`;
+    if (st.correct > 0) return `<span class="word-mastery correct" title="正解済み（正答率 ${acc}%）" aria-label="正解済み">${icon('check', 12)}</span>`;
+    return `<span class="word-mastery seen" title="学習済み" aria-label="学習済み"><i></i></span>`;
   }
 
   function wordListHtml(group, st) {
@@ -1400,6 +1451,7 @@
           <div class="hero-stats">
             <span><strong>${st.total}</strong>語</span>
             <span>学習済み <strong>${st.studied}</strong>語</span>
+            ${st.weak > 0 ? `<span>苦手 <strong>${st.weak}</strong>語</span>` : ''}
             <span>学習カバー率 <strong>${st.progress}</strong>%</span>
           </div>
           <div class="progress on-color hero-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${st.progress}" aria-label="学習カバー率"><span style="width:${st.progress}%"></span></div>
@@ -1416,7 +1468,7 @@
         <div class="section-head">
           <div>
             <h2>収録単語 <span class="count-pill">${st.total}</span></h2>
-            <p class="section-sub">${st.total === 0 ? '手動またはCSVで単語を追加しましょう。' : st.correct > 0 ? `${st.correct}語を正解済み。くり返して身につけましょう。` : '右のボタンから、いつでも編集・削除できます。'}</p>
+            <p class="section-sub">${st.total === 0 ? '手動またはCSVで単語を追加しましょう。' : st.correct > 0 ? `${st.correct}語を正解済み。${st.weak > 0 ? `苦手な${st.weak}語は「学習をはじめる」から集中復習できます。` : 'くり返して身につけましょう。'}` : '右のボタンから、いつでも編集・削除できます。'}</p>
           </div>
           ${st.total > 0 ? `<div class="word-tools"><label class="search-box">${icon('search', 17)}<input id="word-search" type="search" placeholder="単語を検索" value="${esc(ui.wordQuery)}" autocomplete="off" aria-label="収録単語を検索"></label></div>` : ''}
         </div>
@@ -2126,6 +2178,20 @@
     return unique.size >= 4;
   }
 
+  function wordsByScope(group, scope) {
+    if (scope === 'weak') return group.words.filter(isWeakWord);
+    if (scope === 'wrong') return group.words.filter(isWrongWord);
+    return group.words.slice();
+  }
+
+  function resolveStudyPool(group, config) {
+    if (config && Array.isArray(config.wordIds)) {
+      const ids = new Set(config.wordIds);
+      return group.words.filter(w => ids.has(w.id));
+    }
+    return wordsByScope(group, config && config.scope);
+  }
+
   function openSetupModal(groupId) {
     const g = getGroup(groupId);
     if (!g) return;
@@ -2140,6 +2206,7 @@
       groupId,
       mode: canQuiz ? 'quiz' : 'card',
       direction: 'term-ja',
+      scope: 'all',
       count: total > 10 ? 10 : 'all'
     });
   }
@@ -2148,6 +2215,14 @@
     const g = getGroup(m.groupId);
     if (!g) return '';
     const total = g.words.length;
+    if (!SCOPE_META[m.scope]) m.scope = 'all';
+    const scopeCounts = {
+      all: total,
+      weak: wordsByScope(g, 'weak').length,
+      wrong: wordsByScope(g, 'wrong').length
+    };
+    if (scopeCounts[m.scope] === 0) m.scope = 'all';
+    const poolTotal = scopeCounts[m.scope];
     const canQuiz = quizAvailable(g, m.direction);
     const mode = (m.mode === 'quiz' && !canQuiz) ? 'card' : m.mode;
     m.mode = mode;
@@ -2165,10 +2240,20 @@
       </button>`;
     }).join('');
 
+    const scopeChips = Object.keys(SCOPE_META).map(id => {
+      const meta = SCOPE_META[id];
+      const count = scopeCounts[id];
+      const selected = m.scope === id;
+      const disabled = count === 0;
+      const emptyNote = id === 'weak' ? 'まだ苦手な単語がありません' : 'まだ間違えた単語がありません';
+      const title = disabled ? emptyNote : meta.desc;
+      return `<button type="button" class="scope-chip ${selected ? 'is-selected' : ''}" data-pick-scope="${id}" aria-pressed="${selected}" ${disabled ? 'disabled' : ''} title="${esc(title)}">${meta.label} <b>${count}</b>語</button>`;
+    }).join('');
+
     const countChips = [];
-    if (total > 5) countChips.push({ value: 5, label: '5問' });
-    if (total > 10) countChips.push({ value: 10, label: '10問' });
-    countChips.push({ value: 'all', label: `すべて（${total}問）` });
+    if (poolTotal > 5) countChips.push({ value: 5, label: '5問' });
+    if (poolTotal > 10) countChips.push({ value: 10, label: '10問' });
+    countChips.push({ value: 'all', label: `すべて（${poolTotal}問）` });
     if (m.count !== 'all' && !countChips.some(c => c.value === m.count)) m.count = 'all';
 
     const directionControl = mode === 'typing'
@@ -2202,15 +2287,23 @@
 
       <div class="setup-row">
         <div class="setup-label">
+          <strong>出題範囲</strong>
+          <span>${SCOPE_META[m.scope].desc}</span>
+        </div>
+        <div class="count-chips scope-chips" role="group" aria-label="出題範囲">${scopeChips}</div>
+      </div>
+
+      <div class="setup-row">
+        <div class="setup-label">
           <strong>出題数</strong>
-          <span>${m.count === 'all' ? `${total}語すべてを出題します。` : `${m.count}語をランダムに出題します。`}</span>
+          <span>${m.count === 'all' ? `${poolTotal}語すべてを出題します。` : `${poolTotal}語から${m.count}語をランダムに出題します。`}</span>
         </div>
         <div class="count-chips" role="group" aria-label="出題数">
           ${countChips.map(c => `<button type="button" class="count-chip ${m.count === c.value ? 'is-selected' : ''}" data-pick-count="${c.value}" aria-pressed="${m.count === c.value}">${c.label}</button>`).join('')}
         </div>
       </div>
 
-      <button type="button" class="btn btn-primary btn-lg btn-block" id="start-study-btn">${icon('play', 19)} 学習スタート</button>
+      <button type="button" class="btn btn-primary btn-lg btn-block" id="start-study-btn" ${poolTotal === 0 ? 'disabled' : ''}>${icon('play', 19)} 学習スタート</button>
     `);
   }
 
@@ -2220,12 +2313,20 @@
     const g = getGroup(m.groupId);
     if (!g || g.words.length === 0) return;
 
+    const scope = SCOPE_META[m.scope] ? m.scope : 'all';
+    const pool = wordsByScope(g, scope);
+    if (pool.length === 0) {
+      toast(scope === 'weak' ? '苦手な単語がありません' : '間違えた単語がありません', 'error');
+      return;
+    }
+
     let mode = m.mode;
     if (mode === 'quiz' && !quizAvailable(g, m.direction)) mode = 'card';
     const config = {
       mode,
       direction: mode === 'typing' ? 'ja-term' : m.direction,
-      count: m.count
+      count: m.count,
+      scope
     };
 
     ui.study = createSession(g, config);
@@ -2238,10 +2339,12 @@
      ======================================================================== */
   function createSession(group, config) {
     const mode = config.mode;
+    const scope = SCOPE_META[config.scope] ? config.scope : 'all';
+    const wordIds = Array.isArray(config.wordIds) ? config.wordIds.slice() : null;
     const targetKey = mode === 'typing' ? 'term' : (config.direction === 'term-ja' ? 'meaning' : 'term');
     const promptKey = mode === 'typing' ? 'meaning' : (targetKey === 'meaning' ? 'term' : 'meaning');
 
-    const pool = shuffle(group.words);
+    const pool = shuffle(resolveStudyPool(group, { scope, wordIds }));
     const count = config.count === 'all' ? pool.length : Math.min(Number(config.count) || pool.length, pool.length);
     const picked = pool.slice(0, count);
 
@@ -2282,7 +2385,9 @@
       mode,
       direction: config.direction,
       count: config.count,
-      config: { mode, direction: config.direction, count: config.count },
+      scope,
+      wordIds,
+      config: { mode, direction: config.direction, count: config.count, scope, wordIds },
       questions,
       index: 0,
       phase: 'question',
@@ -2292,8 +2397,7 @@
       entered: false,
       statsSnapshot: group.words.map(w => ({
         wordId: w.id,
-        seen: Number(w.stats && w.stats.seen) || 0,
-        correct: Number(w.stats && w.stats.correct) || 0
+        stats: normalizeWordStats(w.stats)
       }))
     };
   }
@@ -2304,7 +2408,7 @@
     if (!g) return;
     s.statsSnapshot.forEach(snap => {
       const w = getWord(g, snap.wordId);
-      if (w) w.stats = { seen: snap.seen, correct: snap.correct };
+      if (w) w.stats = normalizeWordStats(snap.stats || snap);
     });
     // Restoring the pre-study snapshot only reverts local progress; do not push,
     // so changes made on other devices while studying are not overwritten.
@@ -2316,9 +2420,18 @@
     if (!g) return;
     const w = getWord(g, q.wordId);
     if (!w) return;
-    if (!w.stats) w.stats = { seen: 0, correct: 0 };
-    w.stats.seen = (Number(w.stats.seen) || 0) + 1;
-    if (isCorrect) w.stats.correct = (Number(w.stats.correct) || 0) + 1;
+    const st = normalizeWordStats(w.stats);
+    st.seen += 1;
+    if (isCorrect) {
+      st.correct += 1;
+      st.streak += 1;
+      st.lastResult = 'correct';
+    } else {
+      st.streak = 0;
+      st.lastResult = 'wrong';
+    }
+    st.lastAt = Date.now();
+    w.stats = st;
   }
 
   function maskAnswer(answer) {
@@ -2565,6 +2678,7 @@
       groupId: s.groupId,
       groupTitle: s.groupTitle,
       mode: s.mode,
+      scope: s.scope === 'weak' || s.scope === 'wrong' ? s.scope : 'all',
       correct,
       total,
       score,
@@ -2618,10 +2732,47 @@
       navigate('#/home');
       return;
     }
-    let config = s.config;
+    let config = s.config || { mode: s.mode, direction: s.direction, count: s.count, scope: s.scope };
+    if (resolveStudyPool(g, config).length === 0) {
+      // 苦手・間違い指定で対象がなくなった場合は、全単語で出題し直す
+      config = { ...config, scope: 'all', wordIds: null };
+      toast('対象の単語がなくなったため、全単語で出題します');
+    }
     if (config.mode === 'quiz' && !quizAvailable(g, config.direction)) {
       config = { ...config, mode: 'card' };
     }
+    ui.study = createSession(g, config);
+    renderStudy();
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+
+  function retryWrongStudy() {
+    const s = ui.study;
+    if (!s || s.phase !== 'result') return;
+    const g = getGroup(s.groupId);
+    if (!g || g.words.length === 0) {
+      ui.study = null;
+      navigate('#/home');
+      return;
+    }
+    const existing = new Set(g.words.map(w => w.id));
+    const ids = s.questions
+      .filter(q => q.done && !q.correct)
+      .map(q => q.wordId)
+      .filter(id => existing.has(id));
+    if (ids.length === 0) {
+      toast('復習する単語がありません');
+      return;
+    }
+    let mode = s.mode;
+    if (mode === 'quiz' && !quizAvailable(g, s.direction)) mode = 'card';
+    const config = {
+      mode,
+      direction: mode === 'typing' ? 'ja-term' : s.direction,
+      count: 'all',
+      scope: 'wrong',
+      wordIds: ids
+    };
     ui.study = createSession(g, config);
     renderStudy();
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -2653,12 +2804,13 @@
       : pct >= 70 ? 'いい調子！あと少しで完璧です。'
       : pct >= 50 ? '半分クリア！復習してもう一歩です。'
       : 'ここから伸びます。もう一度チャレンジしてみましょう。';
+    const scopeLabel = (s.scope === 'weak' || s.scope === 'wrong') ? ` ・ ${SCOPE_META[s.scope].label}` : '';
 
     return `<section class="view result-view">
       <div class="confetti" aria-hidden="true">${buildConfetti()}</div>
       <p class="eyebrow">SESSION COMPLETE</p>
       <h1 class="result-title">${title}</h1>
-      <p class="result-sub">${esc(s.groupTitle)} ・ ${MODE_META[s.mode].label}モード</p>
+      <p class="result-sub">${esc(s.groupTitle)} ・ ${MODE_META[s.mode].label}モード${scopeLabel}</p>
 
       <div class="score-wrap">
         <svg class="score-ring" viewBox="0 0 200 200" aria-hidden="true">
@@ -2687,7 +2839,8 @@
       </div>` : ''}
 
       <div class="result-actions">
-        <button type="button" class="btn btn-primary btn-lg" data-retry-study>${icon('rotate', 18)} もう一度学習する</button>
+        ${wrong.length ? `<button type="button" class="btn btn-primary btn-lg" data-retry-wrong>${icon('rotate', 18)} 間違えた${wrong.length}語だけ復習する</button>` : ''}
+        <button type="button" class="btn ${wrong.length ? 'btn-soft' : 'btn-primary'} btn-lg" data-retry-study>${icon('rotate', 18)} もう一度学習する</button>
         <button type="button" class="btn btn-soft btn-lg" data-back-group="${esc(s.groupId)}">単語帳に戻る</button>
       </div>
     </section>`;
@@ -2733,11 +2886,12 @@
     const recentHtml = recent.length ? `<div class="session-list">${recent.map(s => {
       const meta = MODE_META[s.mode] || MODE_META.quiz;
       const cls = s.score >= 80 ? 'high' : s.score >= 50 ? 'mid' : 'low';
+      const scopeTag = s.scope === 'weak' ? '（苦手だけ）' : s.scope === 'wrong' ? '（間違えた単語だけ）' : '';
       return `<div class="session-item">
         <span class="session-ico ${modeClass(s.mode)}">${icon(meta.icon, 18)}</span>
         <div class="session-body">
           <div class="session-title">${esc(s.groupTitle)}</div>
-          <div class="session-meta">${meta.label} ・ ${formatSessionDate(s.date)} ・ ${s.correct}/${s.total}問正解</div>
+          <div class="session-meta">${meta.label}${scopeTag} ・ ${formatSessionDate(s.date)} ・ ${s.correct}/${s.total}問正解</div>
         </div>
         <span class="session-score ${cls}">${s.score}%</span>
       </div>`;
@@ -3136,6 +3290,14 @@ hobby,趣味</pre>
       return;
     }
 
+    if (btn.matches('[data-pick-scope]')) {
+      const m = ui.modal;
+      if (!m || m.type !== 'setup') return;
+      m.scope = SCOPE_META[btn.dataset.pickScope] ? btn.dataset.pickScope : 'all';
+      renderModal(`[data-pick-scope="${m.scope}"]`);
+      return;
+    }
+
     if (btn.matches('[data-pick-count]')) {
       const m = ui.modal;
       if (!m || m.type !== 'setup') return;
@@ -3187,6 +3349,11 @@ hobby,趣味</pre>
 
     if (btn.matches('[data-typing-hint]')) {
       revealTypingHint();
+      return;
+    }
+
+    if (btn.matches('[data-retry-wrong]')) {
+      retryWrongStudy();
       return;
     }
 
